@@ -9,6 +9,7 @@ use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManager;
 use JMS\JobQueueBundle\Entity\Job;
 use JMS\JobQueueBundle\Entity\Repository\JobManager;
+use JMS\JobQueueBundle\Exception\InvalidArgumentException;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -33,16 +34,22 @@ class CleanUpCommand extends Command
             ->addOption('max-retention', null, InputOption::VALUE_REQUIRED, 'The maximum retention time (value must be parsable by DateTime).', '7 days')
             ->addOption('max-retention-succeeded', null, InputOption::VALUE_REQUIRED, 'The maximum retention time for succeeded jobs (value must be parsable by DateTime).', '1 hour')
             ->addOption('per-call', null, InputOption::VALUE_REQUIRED, 'The maximum number of jobs to clean-up per call.', 1000)
+            ->addOption('batch-size', null, InputOption::VALUE_REQUIRED, 'The maximum number of jobs to delete per transaction', 50)
         ;
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
+        $batchSize = filter_var($input->getOption('batch-size'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($batchSize === false) {
+            throw new InvalidArgumentException('The batch size must be a whole number of at least 1.');
+        }
+
         /** @var EntityManager $em */
         $em = $this->registry->getManagerForClass(Job::class);
         $con = $em->getConnection();
 
-        $this->cleanUpExpiredJobs($em, $con, $input);
+        $this->cleanUpExpiredJobs($em, $con, $input, $batchSize);
         $this->collectStaleJobs($em);
 
         return Command::SUCCESS;
@@ -86,7 +93,7 @@ class CleanUpCommand extends Command
         } while ($job !== null);
     }
 
-    private function cleanUpExpiredJobs(EntityManager $em, Connection $con, InputInterface $input): void
+    private function cleanUpExpiredJobs(EntityManager $em, Connection $con, InputInterface $input, int $batchSize): void
     {
         $incomingDepsSql = $con->getDatabasePlatform()->modifyLimitQuery("SELECT 1 FROM jms_job_dependencies WHERE dest_job_id = :id", 1);
 
@@ -100,14 +107,18 @@ class CleanUpCommand extends Command
                     $this->resolveDependencies($em, $job);
                     $em->remove($job);
                 });
-
-                continue;
+            } else {
+                $em->remove($job);
             }
-
-            $em->remove($job);
 
             if ($count >= $input->getOption('per-call')) {
                 break;
+            }
+
+            // Deleting a job blocks inserts of new jobs on MySQL until the commit, so keep transactions short.
+            // The scheduled deletions also contain the retry jobs, which are removed by cascade.
+            if (count($em->getUnitOfWork()->getScheduledEntityDeletions()) >= $batchSize) {
+                $em->flush();
             }
         }
 
