@@ -90,6 +90,27 @@ class CleanUpCommandTest extends BaseTestCase
     }
 
     #[Test]
+    public function cleanUp_MoreExpiredJobsWithDependentsThanPerCall_DeletesOnlyPerCallJobs(): void
+    {
+        $previousJob = null;
+        for ($i = 0; $i < 5; $i++) {
+            $job = $this->createClosedJob('chain', Job::STATE_FINISHED);
+            if ($previousJob !== null) {
+                $job->addDependency($previousJob);
+            }
+            $this->em->persist($job);
+            $previousJob = $job;
+        }
+        $this->em->flush();
+        $this->setClosedAt('-2 hours', 'chain');
+        $this->em->clear();
+
+        $this->runCleanUp(['--per-call' => '2']);
+
+        $this->assertSame(3, $this->countJobs());
+    }
+
+    #[Test]
     public function cleanUp_JobsWithinRetentionTime_KeepsThem(): void
     {
         $this->createClosedJobs(1, '-2 hours', Job::STATE_FINISHED, 'expired-succeeded');

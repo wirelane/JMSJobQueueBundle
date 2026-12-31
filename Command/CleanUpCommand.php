@@ -107,11 +107,9 @@ class CleanUpCommand extends Command
                     $this->resolveDependencies($em, $job);
                     $em->remove($job);
                 });
-
-                continue;
+            } else {
+                $em->remove($job);
             }
-
-            $em->remove($job);
 
             if ($count >= $input->getOption('per-call')) {
                 break;
